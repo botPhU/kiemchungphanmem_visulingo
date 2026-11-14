@@ -186,9 +186,21 @@ export function formatTimeAgo(dateInput?: string | number | Date | null): string
   return `${dateObj.getDate()} thg ${dateObj.getMonth() + 1}`;
 }
 
+const MOMENTS_KEY = 'visulingo_locket_moments';
+let memoryMomentsCache: MomentPost[] | null = null;
+
+export function saveMoments(moments: MomentPost[]): void {
+  memoryMomentsCache = moments;
+  try {
+    localStorage.setItem(MOMENTS_KEY, JSON.stringify(moments));
+  } catch (err) {
+    console.warn('Không thể lưu localStorage (ảnh lớn), đã lưu bộ nhớ RAM:', err);
+  }
+}
+
 export function deleteMoment(momentId: string): void {
   const moments = getMoments().filter((m) => m.id !== momentId);
-  localStorage.setItem(MOMENTS_KEY, JSON.stringify(moments));
+  saveMoments(moments);
   window.dispatchEvent(new Event('visulingo_moments_changed'));
 
   // Xóa trên Neon PostgreSQL Cloud trong nền
@@ -196,8 +208,6 @@ export function deleteMoment(momentId: string): void {
     api.delete(`/moments/${momentId}`).catch(() => {});
   }
 }
-
-const MOMENTS_KEY = 'visulingo_locket_moments';
 
 const FAKE_MOMENT_IDS = new Set([
   'moment-1',
@@ -227,8 +237,6 @@ export function isFakeMoment(m: MomentPost): boolean {
   if (FAKE_IMAGE_SUBSTRINGS.some((sub) => m.imageUrl.includes(sub))) return true;
   return false;
 }
-
-let memoryMomentsCache: MomentPost[] | null = null;
 
 export function getMoments(): MomentPost[] {
   if (memoryMomentsCache && memoryMomentsCache.length > 0) {
@@ -330,7 +338,9 @@ export function getMoments(): MomentPost[] {
     });
 
     if (modified) {
-      localStorage.setItem(MOMENTS_KEY, JSON.stringify(sanitized));
+      saveMoments(sanitized);
+    } else {
+      memoryMomentsCache = sanitized;
     }
 
     // Nếu người dùng đã có bài đăng hôm nay, kích hoạt / duy trì ngọn lửa streak
@@ -376,7 +386,7 @@ export function addMoment(moment: Omit<MomentPost, 'id' | 'timeAgo' | 'reactions
     comments: [],
   };
   moments.unshift(newMoment);
-  localStorage.setItem(MOMENTS_KEY, JSON.stringify(moments));
+  saveMoments(moments);
   window.dispatchEvent(new Event('visulingo_moments_changed'));
 
   // Đồng bộ ngay lập tức lên Neon Cloud PostgreSQL để người khác thấy bài đăng
@@ -395,7 +405,7 @@ export function addMoment(moment: Omit<MomentPost, 'id' | 'timeAgo' | 'reactions
         const cloudId = res.data.moment.id;
         const currentList = getMoments();
         const updatedList = currentList.map((m) => (m.id === localTempId ? { ...m, id: cloudId } : m));
-        localStorage.setItem(MOMENTS_KEY, JSON.stringify(updatedList));
+        saveMoments(updatedList);
         window.dispatchEvent(new Event('visulingo_moments_changed'));
       }
     })
@@ -443,7 +453,7 @@ export function reactToMoment(momentId: string, reaction: 'fire' | 'heart' | 'sp
         actionType: 'view_snap',
       });
     }
-    localStorage.setItem(MOMENTS_KEY, JSON.stringify(moments));
+    saveMoments(moments);
     window.dispatchEvent(new Event('visulingo_moments_changed'));
 
     // Đồng bộ phản ứng thả tim / lửa lên Neon Cloud
@@ -473,66 +483,64 @@ export function syncCloudMoments(): Promise<MomentPost[]> {
       if (Array.isArray(cloudMoments)) {
         const currentList = getMoments();
 
+        // 1. Lọc trùng lặp từ Cloud: mỗi ảnh của mỗi tác giả chỉ giữ duy nhất 1 bài đăng mới nhất
+        const seenPhotoKeys = new Set<string>();
+        const uniqueCloudMoments: MomentPost[] = [];
+        for (const cm of cloudMoments) {
+          if (isFakeMoment(cm)) continue;
+          const photoKey = `${(cm.author?.name || '').toLowerCase().trim()}_${cm.imageUrl}`;
+          if (seenPhotoKeys.has(photoKey)) {
+            continue; // Bỏ qua bản ghi trùng lặp trên Cloud
+          }
+          seenPhotoKeys.add(photoKey);
+          uniqueCloudMoments.push(cm);
+        }
+
         const mergedMap = new Map<string, MomentPost>();
 
-        // 1. Đưa các bài đăng thực tế từ Cloud vào làm chuẩn, bảo tồn tương tác local
-        cloudMoments.forEach((cm) => {
-          if (!isFakeMoment(cm)) {
-            const localExisting = currentList.find((m) => m.id === cm.id);
-            const localComments = localExisting?.comments || [];
-            const cloudComments = cm.comments || [];
+        // 2. Đưa các bài đăng thực tế từ Cloud vào map, bảo tồn tương tác local
+        uniqueCloudMoments.forEach((cm) => {
+          const localExisting = currentList.find(
+            (m) =>
+              m.id === cm.id ||
+              (m.imageUrl === cm.imageUrl &&
+                (m.author?.name || '').toLowerCase().trim() === (cm.author?.name || '').toLowerCase().trim())
+          );
+          const localComments = localExisting?.comments || [];
+          const cloudComments = cm.comments || [];
 
-            // Gộp comments từ cloud và local không trùng lặp
-            const commentMap = new Map<string, MomentComment>();
-            cloudComments.forEach((c) => commentMap.set(c.id, c));
-            localComments.forEach((c) => commentMap.set(c.id, c));
-            const mergedComments = Array.from(commentMap.values());
+          // Gộp comments từ cloud và local không trùng lặp
+          const commentMap = new Map<string, MomentComment>();
+          cloudComments.forEach((c) => commentMap.set(c.id, c));
+          localComments.forEach((c) => commentMap.set(c.id, c));
+          const mergedComments = Array.from(commentMap.values());
 
-            // Bảo toàn trạng thái thả tim / lửa của người dùng máy này
-            const preservedUserReacted = localExisting?.userReacted || cm.userReacted || null;
+          // Bảo toàn trạng thái thả tim / lửa của người dùng máy này
+          const preservedUserReacted = localExisting?.userReacted || cm.userReacted || null;
 
-            const merged: MomentPost = {
-              ...cm,
-              userId: cm.userId || (cm as any).user_id || localExisting?.userId || null,
-              comments: mergedComments,
-              userReacted: preservedUserReacted,
-              reactions: {
-                fire: Math.max(cm.reactions?.fire || 0, localExisting?.reactions?.fire || 0),
-                heart: Math.max(cm.reactions?.heart || 0, localExisting?.reactions?.heart || 0),
-                sparkles: Math.max(cm.reactions?.sparkles || 0, localExisting?.reactions?.sparkles || 0),
-              },
-            };
-            mergedMap.set(cm.id, merged);
-          }
+          const merged: MomentPost = {
+            ...cm,
+            userId: cm.userId || (cm as any).user_id || localExisting?.userId || null,
+            comments: mergedComments,
+            userReacted: preservedUserReacted,
+            reactions: {
+              fire: Math.max(cm.reactions?.fire || 0, localExisting?.reactions?.fire || 0),
+              heart: Math.max(cm.reactions?.heart || 0, localExisting?.reactions?.heart || 0),
+              sparkles: Math.max(cm.reactions?.sparkles || 0, localExisting?.reactions?.sparkles || 0),
+            },
+          };
+          mergedMap.set(cm.id, merged);
         });
 
-        // 2. Chỉ giữ lại các bài đăng local thật người dùng vừa chụp trên máy này (bắt đầu bằng 'moment-')
+        // 3. Với các bài đăng local (bắt đầu bằng 'moment-'):
+        // Nếu ảnh này đã có trên Cloud (seenPhotoKeys có photoKey), bản ghi Cloud đã có rồi -> KHÔNG đưa bản local vào nữa!
+        // Nếu ảnh này CHƯA có trên Cloud (ví dụ vừa chụp vài giây trước khi có mạng): giữ lại bản local tạm thời
+        // TUYỆT ĐỐI KHÔNG gọi api.post('/moments') trong syncCloudMoments để triệt tiêu hoàn toàn vòng lặp đăng vô tận!
         currentList.forEach((lm) => {
           if (lm.id && lm.id.startsWith('moment-') && !isFakeMoment(lm)) {
-            if (!mergedMap.has(lm.id)) {
+            const photoKey = `${(lm.author?.name || '').toLowerCase().trim()}_${lm.imageUrl}`;
+            if (!seenPhotoKeys.has(photoKey) && !mergedMap.has(lm.id)) {
               mergedMap.set(lm.id, lm);
-
-              // Tự động đẩy lên Cloud Neon PostgreSQL
-              api
-                .post<{ moment: MomentPost }>('/moments', {
-                  authorName: lm.author.name,
-                  authorAvatar: lm.author.avatar,
-                  authorBadge: lm.author.badge,
-                  caption: lm.caption,
-                  imageUrl: lm.imageUrl,
-                  tagThemeId: lm.tagThemeId,
-                  vocabTags: lm.vocabTags,
-                })
-                .then((upRes) => {
-                  if (upRes.data?.moment?.id) {
-                    const updated = getMoments().map((m) =>
-                      m.id === lm.id ? { ...m, id: upRes.data.moment.id } : m
-                    );
-                    localStorage.setItem(MOMENTS_KEY, JSON.stringify(updated));
-                    window.dispatchEvent(new Event('visulingo_moments_changed'));
-                  }
-                })
-                .catch(() => {});
             }
           }
         });
@@ -546,16 +554,8 @@ export function syncCloudMoments(): Promise<MomentPost[]> {
           return timeB - timeA;
         });
 
-        // Cập nhật bộ nhớ RAM tức thì
-        memoryMomentsCache = mergedList;
-
-        // Lưu vào localStorage an toàn (không bị văng nếu dữ liệu ảnh lớn vượt hạn mức)
-        try {
-          localStorage.setItem(MOMENTS_KEY, JSON.stringify(mergedList));
-        } catch (storageErr) {
-          console.warn('Dữ liệu ảnh lớn, đã ưu tiên lưu bộ nhớ RAM:', storageErr);
-        }
-
+        // Cập nhật cả RAM cache và localStorage an toàn
+        saveMoments(mergedList);
         window.dispatchEvent(new Event('visulingo_moments_changed'));
 
         return mergedList;
@@ -613,7 +613,7 @@ export function addCommentToMoment(momentId: string, text: string): MomentCommen
   };
 
   target.comments.push(newComment);
-  localStorage.setItem(MOMENTS_KEY, JSON.stringify(moments));
+  saveMoments(moments);
   window.dispatchEvent(new Event('visulingo_moments_changed'));
 
   // Kích hoạt thông báo khi có bình luận mới

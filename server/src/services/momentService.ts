@@ -42,13 +42,32 @@ function computeTimeAgo(dateString: string): string {
 
 export async function listMoments(limit = 60): Promise<MomentRecord[]> {
   try {
+    // Dọn dẹp các dòng trùng lặp trong database (nếu trước đó bị spam do vòng lặp đồng bộ)
+    query(`
+      DELETE FROM moments
+      WHERE id IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (
+            PARTITION BY author_name, image_url 
+            ORDER BY created_at DESC
+          ) as rnum
+          FROM moments
+        ) sub
+        WHERE sub.rnum > 1
+      )
+    `).catch(() => {});
+
     const safeLimit = Math.min(Math.max(1, limit), 100);
     let rows: any[] = [];
     try {
       rows = await query<any>(
-        `SELECT id, user_id, author_name, author_avatar, author_badge, caption,
-                image_url, tag_theme_id, vocab_tags, reactions, comments, created_at
-         FROM moments
+        `SELECT * FROM (
+           SELECT DISTINCT ON (author_name, image_url)
+                  id, user_id, author_name, author_avatar, author_badge, caption,
+                  image_url, tag_theme_id, vocab_tags, reactions, comments, created_at
+           FROM moments
+           ORDER BY author_name, image_url, created_at DESC
+         ) sub
          ORDER BY created_at DESC
          LIMIT $1`,
         [safeLimit]
@@ -59,18 +78,26 @@ export async function listMoments(limit = 60): Promise<MomentRecord[]> {
         try {
           await query(`ALTER TABLE moments ADD COLUMN IF NOT EXISTS comments JSONB DEFAULT '[]'::jsonb`);
           rows = await query<any>(
-            `SELECT id, user_id, author_name, author_avatar, author_badge, caption,
-                    image_url, tag_theme_id, vocab_tags, reactions, comments, created_at
-             FROM moments
+            `SELECT * FROM (
+               SELECT DISTINCT ON (author_name, image_url)
+                      id, user_id, author_name, author_avatar, author_badge, caption,
+                      image_url, tag_theme_id, vocab_tags, reactions, comments, created_at
+               FROM moments
+               ORDER BY author_name, image_url, created_at DESC
+             ) sub
              ORDER BY created_at DESC
              LIMIT $1`,
             [safeLimit]
           );
         } catch {
           rows = await query<any>(
-            `SELECT id, user_id, author_name, author_avatar, author_badge, caption,
-                    image_url, tag_theme_id, vocab_tags, reactions, created_at
-             FROM moments
+            `SELECT * FROM (
+               SELECT DISTINCT ON (author_name, image_url)
+                      id, user_id, author_name, author_avatar, author_badge, caption,
+                      image_url, tag_theme_id, vocab_tags, reactions, created_at
+               FROM moments
+               ORDER BY author_name, image_url, created_at DESC
+             ) sub
              ORDER BY created_at DESC
              LIMIT $1`,
             [safeLimit]
@@ -121,6 +148,39 @@ export async function createMoment(data: {
   const tagThemeId = data.tagThemeId || 'classic';
   const vocabTagsJson = JSON.stringify(data.vocabTags || []);
   const initialReactions = JSON.stringify({ fire: 0, heart: 0 });
+
+  // Chống tạo trùng lặp: nếu cùng người dùng vừa gửi cùng 1 ảnh, trả về bản ghi đã có
+  try {
+    const existing = await queryOne<any>(
+      `SELECT id, user_id, author_name, author_avatar, author_badge, caption, image_url, tag_theme_id, vocab_tags, reactions, created_at
+       FROM moments
+       WHERE author_name = $1 AND image_url = $2
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [authorName, data.imageUrl]
+    );
+    if (existing) {
+      logger.info(`[MomentService] Prevented duplicate moment creation for ${authorName}`);
+      return {
+        id: existing.id,
+        userId: existing.user_id,
+        author: {
+          name: existing.author_name,
+          avatar: existing.author_avatar,
+          badge: existing.author_badge,
+        },
+        caption: existing.caption || '',
+        imageUrl: existing.image_url,
+        tagThemeId: existing.tag_theme_id || 'classic',
+        vocabTags: Array.isArray(existing.vocab_tags) ? existing.vocab_tags : [],
+        reactions: existing.reactions || { fire: 0, heart: 0 },
+        createdAt: existing.created_at ? new Date(existing.created_at).toISOString() : new Date().toISOString(),
+        timeAgo: 'Vừa xong',
+      };
+    }
+  } catch (err: any) {
+    logger.warn('[MomentService] Duplicate check warning:', err?.message || err);
+  }
 
   const row = await queryOne<any>(
     `INSERT INTO moments (user_id, author_name, author_avatar, author_badge, caption, image_url, tag_theme_id, vocab_tags, reactions)

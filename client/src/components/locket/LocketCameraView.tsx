@@ -425,8 +425,13 @@ const getMeaningForWord = (word: string) => {
     savePhotoToAlbum(selectedAlbumId, imageUrl, finalVocabTags, caption.trim());
     incrementChallengeProgress('snap_photos', 1);
 
-    // isShareInProgress.current KHÔNG reset ở đây — component sẽ unmount sau onMomentShared()
-    // nên tự nhiên guard bị xoá khi component mount lại lần sau
+    // Dọn sạch trạng thái ảnh sau khi đăng thành công để không bị gửi lại
+    setImageUrl(null);
+    setEditableTags([]);
+    setDetectionResult(null);
+    setCaption('');
+    setIsSharing(false);
+
     onMomentShared?.();
   };
 
@@ -885,8 +890,17 @@ const getMeaningForWord = (word: string) => {
             disabled={isSharing || isAnalyzing}
             className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-500 hover:opacity-95 text-slate-950 font-black text-sm shadow-xl shadow-amber-400/20 flex items-center justify-center gap-2 transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50"
           >
-            <Send className="w-4 h-4 fill-slate-950" />
-            <span>{editableTags.length > 0 ? 'Lưu vào Album & Đăng lên Feed' : 'Đăng ảnh lên Feed'}</span>
+            {isSharing ? (
+              <>
+                <div className="w-4 h-4 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
+                <span>Đang đăng lên Feed...</span>
+              </>
+            ) : (
+              <>
+                <Send className="w-4 h-4 fill-slate-950" />
+                <span>{editableTags.length > 0 ? 'Lưu vào Album & Đăng lên Feed' : 'Đăng ảnh lên Feed'}</span>
+              </>
+            )}
           </button>
         </div>
       )}
